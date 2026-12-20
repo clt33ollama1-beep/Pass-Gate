@@ -1,0 +1,6 @@
+{
+  "name": "Keystone",
+  "description": "A zero-knowledge encrypted password keeper with multi-vault organization, live 2FA authenticator codes, Watchtower security auditing, and a built-in password generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

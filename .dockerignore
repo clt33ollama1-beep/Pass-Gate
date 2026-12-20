@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-server
+data
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+npm-debug.log*
+.DS_Store
