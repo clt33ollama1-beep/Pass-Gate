@@ -22,6 +22,7 @@ import {
   VaultStatusResponse,
 } from './lib/api';
 import {
+  clearSessionKey,
   createId,
   DerivedSessionKey,
   encryptWithSessionKey,
@@ -138,7 +139,10 @@ export default function App() {
 
   const handleLock = useCallback(
     async (reason?: string) => {
-      setSession(null);
+      setSession((prev) => {
+        clearSessionKey(prev);
+        return null;
+      });
       setPayload(null);
       setSelectedItemId(null);
       setEditorState({ open: false });

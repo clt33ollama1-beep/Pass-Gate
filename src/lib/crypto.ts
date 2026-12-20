@@ -1,6 +1,26 @@
+import { gcm } from '@noble/ciphers/aes.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha1 } from '@noble/hashes/legacy.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { EncryptedEnvelope, VaultPayload } from '../types/vault';
 
 export const PBKDF2_ITERATIONS = 310000;
+
+function hasSubtleCrypto(): boolean {
+  return (
+    typeof globalThis !== 'undefined' &&
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.subtle !== 'undefined'
+  );
+}
+
+function getRandomBytes(length: number): Uint8Array<ArrayBuffer> {
+  const buffer = new ArrayBuffer(length);
+  const bytes = new Uint8Array(buffer);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytes;
+}
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -22,16 +42,27 @@ export function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
 }
 
 export interface DerivedSessionKey {
-  key: CryptoKey;
+  key: CryptoKey | null;
+  rawKey: Uint8Array | null;
   authKey: string;
   salt: string;
   iterations: number;
 }
 
+export function clearSessionKey(session: DerivedSessionKey | null): void {
+  if (session?.rawKey) {
+    session.rawKey.fill(0);
+    session.rawKey = null;
+  }
+}
+
 /**
  * Derives two independent 256-bit values from the master password + salt:
- *  - bytes[0..31]: non-extractable AES-256-GCM encryption key (never leaves browser)
+ *  - bytes[0..31]: AES-256-GCM encryption key (kept strictly in browser memory)
  *  - bytes[32..63]: hashed with SHA-256 to produce the server auth verifier key
+ *
+ * Uses native Web Crypto API in secure contexts (HTTPS / localhost) and falls
+ * back to byte-for-byte compatible @noble/ciphers + @noble/hashes on plain HTTP.
  */
 export async function deriveVaultSession(
   masterPassword: string,
@@ -39,47 +70,72 @@ export async function deriveVaultSession(
   iterations: number = PBKDF2_ITERATIONS
 ): Promise<DerivedSessionKey> {
   const encoder = new TextEncoder();
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(masterPassword),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveBits']
-  );
+  const pwBytes = encoder.encode(masterPassword);
 
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: saltBytes,
+  if (hasSubtleCrypto()) {
+    const subtle = globalThis.crypto.subtle;
+    const baseKey = await subtle.importKey(
+      'raw',
+      pwBytes,
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+
+    const bits = await subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes,
+        iterations,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      512
+    );
+
+    const full = new Uint8Array(bits);
+    const encKeyBytes = full.slice(0, 32);
+    const authSeedBytes = full.slice(32, 64);
+
+    const encKey = await subtle.importKey(
+      'raw',
+      encKeyBytes,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+
+    const authHashBuf = await subtle.digest('SHA-256', authSeedBytes);
+    const authKey = bytesToBase64(new Uint8Array(authHashBuf));
+
+    encKeyBytes.fill(0);
+    authSeedBytes.fill(0);
+    full.fill(0);
+
+    return {
+      key: encKey,
+      rawKey: null,
+      authKey,
+      salt: bytesToBase64(saltBytes),
       iterations,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    512
-  );
+    };
+  }
 
-  const full = new Uint8Array(bits);
+  // Plain HTTP fallback (non-secure context where crypto.subtle is unavailable)
+  const full = await pbkdf2Async(sha256, pwBytes, saltBytes, {
+    c: iterations,
+    dkLen: 64,
+  });
   const encKeyBytes = full.slice(0, 32);
   const authSeedBytes = full.slice(32, 64);
+  const authKey = bytesToBase64(sha256(authSeedBytes));
 
-  const encKey = await crypto.subtle.importKey(
-    'raw',
-    encKeyBytes,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-
-  const authHashBuf = await crypto.subtle.digest('SHA-256', authSeedBytes);
-  const authKey = bytesToBase64(new Uint8Array(authHashBuf));
-
-  // Best-effort zeroization of intermediate raw key material
-  encKeyBytes.fill(0);
   authSeedBytes.fill(0);
   full.fill(0);
 
   return {
-    key: encKey,
+    key: null,
+    rawKey: encKeyBytes,
     authKey,
     salt: bytesToBase64(saltBytes),
     iterations,
@@ -90,9 +146,7 @@ export async function createEncryptedVault(
   payload: VaultPayload,
   masterPassword: string
 ): Promise<{ envelope: EncryptedEnvelope; session: DerivedSessionKey }> {
-  const saltBuffer = new ArrayBuffer(16);
-  const saltBytes = new Uint8Array(saltBuffer);
-  crypto.getRandomValues(saltBytes);
+  const saltBytes = getRandomBytes(16);
   const session = await deriveVaultSession(masterPassword, saltBytes, PBKDF2_ITERATIONS);
   const envelope = await encryptWithSessionKey(payload, session);
   return { envelope, session };
@@ -102,15 +156,22 @@ export async function encryptWithSessionKey(
   payload: VaultPayload,
   session: DerivedSessionKey
 ): Promise<EncryptedEnvelope> {
-  const ivBuffer = new ArrayBuffer(12);
-  const iv = new Uint8Array(ivBuffer);
-  crypto.getRandomValues(iv);
+  const iv = getRandomBytes(12);
   const encoded = new TextEncoder().encode(JSON.stringify(payload));
-  const cipherBuffer = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    session.key,
-    encoded
-  );
+  let cipherBytes: Uint8Array;
+
+  if (session.key && hasSubtleCrypto()) {
+    const cipherBuffer = await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      session.key,
+      encoded
+    );
+    cipherBytes = new Uint8Array(cipherBuffer);
+  } else if (session.rawKey) {
+    cipherBytes = gcm(session.rawKey, iv).encrypt(encoded);
+  } else {
+    throw new Error('Vault encryption session is unavailable. Please unlock again.');
+  }
 
   return {
     v: 1,
@@ -118,7 +179,7 @@ export async function encryptWithSessionKey(
     iterations: session.iterations,
     salt: session.salt,
     iv: bytesToBase64(iv),
-    ct: bytesToBase64(new Uint8Array(cipherBuffer)),
+    ct: bytesToBase64(cipherBytes),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -134,18 +195,25 @@ export async function decryptEnvelopeWithSession(
   const ivBytes = base64ToBytes(envelope.iv);
   const ctBytes = base64ToBytes(envelope.ct);
 
-  let plainBuffer: ArrayBuffer;
+  let plainBytes: Uint8Array;
   try {
-    plainBuffer = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: ivBytes },
-      session.key,
-      ctBytes
-    );
+    if (session.key && hasSubtleCrypto()) {
+      const plainBuffer = await globalThis.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: ivBytes },
+        session.key,
+        ctBytes
+      );
+      plainBytes = new Uint8Array(plainBuffer);
+    } else if (session.rawKey) {
+      plainBytes = gcm(session.rawKey, ivBytes).decrypt(ctBytes);
+    } else {
+      throw new Error('No active decryption key.');
+    }
   } catch {
     throw new Error('Incorrect master password or corrupted ciphertext.');
   }
 
-  const text = new TextDecoder().decode(plainBuffer);
+  const text = new TextDecoder().decode(plainBytes);
   const payload = JSON.parse(text) as VaultPayload;
   if (!payload || !Array.isArray(payload.vaults) || !Array.isArray(payload.items)) {
     throw new Error('Vault data failed integrity validation.');
@@ -171,7 +239,7 @@ export async function decryptEnvelope(
 }
 
 /**
- * RFC 6238 TOTP generator using Web Crypto HMAC-SHA1.
+ * RFC 6238 TOTP generator using Web Crypto HMAC-SHA1 (or @noble/hashes fallback on HTTP).
  */
 function base32ToBytes(secret: string): Uint8Array<ArrayBuffer> {
   const cleaned = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
@@ -224,13 +292,6 @@ export async function generateTotpCode(
 ): Promise<{ code: string; remaining: number; period: number }> {
   const secret = extractTotpSecret(rawSecret);
   const keyBytes = base32ToBytes(secret);
-  const key = await crypto.subtle.importKey(
-    'raw',
-    keyBytes,
-    { name: 'HMAC', hash: 'SHA-1' },
-    false,
-    ['sign']
-  );
 
   const epochSec = Math.floor(timestampMs / 1000);
   const counter = Math.floor(epochSec / period);
@@ -241,14 +302,28 @@ export async function generateTotpCode(
   view.setUint32(0, Math.floor(counter / 0x100000000), false);
   view.setUint32(4, counter >>> 0, false);
 
-  const signature = await crypto.subtle.sign('HMAC', key, counterBuf);
-  const hmac = new Uint8Array(signature);
-  const offset = hmac[hmac.length - 1] & 0x0f;
+  let hmacBytes: Uint8Array;
+  if (hasSubtleCrypto()) {
+    const subtle = globalThis.crypto.subtle;
+    const key = await subtle.importKey(
+      'raw',
+      keyBytes,
+      { name: 'HMAC', hash: 'SHA-1' },
+      false,
+      ['sign']
+    );
+    const signature = await subtle.sign('HMAC', key, counterBuf);
+    hmacBytes = new Uint8Array(signature);
+  } else {
+    hmacBytes = hmac(sha1, keyBytes, new Uint8Array(counterBuf));
+  }
+
+  const offset = hmacBytes[hmacBytes.length - 1] & 0x0f;
   const binCode =
-    ((hmac[offset] & 0x7f) << 24) |
-    ((hmac[offset + 1] & 0xff) << 16) |
-    ((hmac[offset + 2] & 0xff) << 8) |
-    (hmac[offset + 3] & 0xff);
+    ((hmacBytes[offset] & 0x7f) << 24) |
+    ((hmacBytes[offset + 1] & 0xff) << 16) |
+    ((hmacBytes[offset + 2] & 0xff) << 8) |
+    (hmacBytes[offset + 3] & 0xff);
 
   const mod = Math.pow(10, digits);
   const code = (binCode % mod).toString().padStart(digits, '0');
@@ -256,8 +331,7 @@ export async function generateTotpCode(
 }
 
 export function createId(prefix: string = 'id'): string {
-  const bytes = new Uint8Array(10);
-  crypto.getRandomValues(bytes);
+  const bytes = getRandomBytes(10);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   return `${prefix}_${hex}`;
 }

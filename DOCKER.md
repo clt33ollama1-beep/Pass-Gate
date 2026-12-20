@@ -43,4 +43,4 @@ tar czf keystone-data-$(date +%F).tar.gz -C ./data .
 
 ## HTTPS recommendation
 
-When exposing Keystone beyond `localhost`, place it behind a TLS-terminating reverse proxy (Caddy, Nginx, or Traefik). Web Crypto API requires HTTPS (or `localhost`) in modern browsers.
+Keystone works over plain HTTP on a trusted LAN (falling back automatically from native Web Crypto to pure-JS PBKDF2-SHA256 and AES-256-GCM when `crypto.subtle` is unavailable). When exposing Keystone beyond a local network, place it behind a TLS-terminating reverse proxy (Caddy, Nginx, or Traefik).
