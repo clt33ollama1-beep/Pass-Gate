@@ -80,7 +80,16 @@ export function createDatabase(dbPath: string = resolveDatabasePath()): Database
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const db = new Database(dbPath);
+  let db: Database.Database;
+  try {
+    db = new Database(dbPath);
+  } catch (err) {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'unknown';
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Unable to open SQLite database at "${dbPath}" (running as uid=${uid}): ${message}. Ensure the directory exists and is writable.`
+    );
+  }
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
