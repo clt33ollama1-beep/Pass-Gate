@@ -34,6 +34,7 @@ import {
   encryptWithSessionKey,
   PBKDF2_ITERATIONS,
 } from '../lib/crypto';
+import { importVaultItemsFromCsv } from '../lib/csvImport';
 import { evaluatePasswordStrength } from '../lib/passwords';
 import { formatBytes, formatRelativeDate, ThemeMode } from '../lib/storage';
 
@@ -281,6 +282,29 @@ export function SettingsModal({
     setBackupError('');
     try {
       const text = await file.text();
+      const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+      const isCsv =
+        file.name.toLowerCase().endsWith('.csv') ||
+        (file.type && file.type.toLowerCase().includes('csv')) ||
+        (!trimmed.startsWith('{') && !trimmed.startsWith('['));
+
+      if (isCsv) {
+        const defaultVaultId = vaults[0]?.id || 'vault_personal';
+        const result = importVaultItemsFromCsv(text, defaultVaultId);
+        if (result.items.length === 0) {
+          setBackupError('No valid entries were found in the CSV file.');
+          return;
+        }
+        onImportItems(result.items);
+        const suffix = result.skipped > 0 ? ` (${result.skipped} empty rows skipped)` : '';
+        onNotify(
+          `Imported ${result.items.length} ${
+            result.items.length === 1 ? 'item' : 'items'
+          } from ${result.formatLabel}${suffix}.`
+        );
+        return;
+      }
+
       const parsed = JSON.parse(text) as EncryptedEnvelope;
       if (parsed.v === 1 && parsed.kdf === 'PBKDF2-SHA256' && parsed.ct && parsed.iv && parsed.salt) {
         let importedItems: VaultItem[];
@@ -308,10 +332,10 @@ export function SettingsModal({
         onImportItems(toAdd);
         onNotify(`Imported ${toAdd.length} items from backup.`);
       } else {
-        setBackupError('Selected file is not a valid .keystone encrypted backup.');
+        setBackupError('Selected file is not a valid .keystone backup or supported .csv file.');
       }
     } catch (err) {
-      setBackupError(err instanceof Error ? err.message : 'Unable to parse backup file.');
+      setBackupError(err instanceof Error ? err.message : 'Unable to parse import file.');
     } finally {
       if (importFileRef.current) importFileRef.current.value = '';
     }
@@ -708,7 +732,7 @@ export function SettingsModal({
                   <input
                     ref={importFileRef}
                     type="file"
-                    accept=".keystone,.json"
+                    accept=".csv,.keystone,.json,text/csv"
                     onChange={handleImportFile}
                     className="hidden"
                   />
@@ -718,10 +742,13 @@ export function SettingsModal({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>Import</span>
+                    <span>Import CSV / Backup</span>
                   </button>
                 </div>
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 -mt-3">
+                Supports encrypted <span className="font-mono">.keystone</span> backups as well as PasswordSafe and Keystone <span className="font-mono">.csv</span> exports (including Chinese headers <span className="font-mono">標題, 類目, 用戶名, 密碼, 網站, 註釋</span>).
+              </p>
 
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
