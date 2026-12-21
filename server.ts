@@ -128,6 +128,13 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+
   app.use(express.json({ limit: '5mb' }));
 
   // Public health endpoint for Docker HEALTHCHECK
@@ -425,6 +432,7 @@ async function startServer(): Promise<void> {
     app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(indexPath);
       } else {
         res.status(503).send('Application build missing. Run npm run build.');

@@ -63,6 +63,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 
   const res = await fetch(path, {
     ...options,
+    cache: 'no-store',
     headers,
   });
 

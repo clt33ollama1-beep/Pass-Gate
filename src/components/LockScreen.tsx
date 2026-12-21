@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Database,
@@ -20,6 +20,7 @@ import {
   PBKDF2_ITERATIONS,
 } from '../lib/crypto';
 import {
+  ApiError,
   setupServerVault,
   unlockServerVault,
   VaultStatusResponse,
@@ -36,11 +37,13 @@ export function LockScreen({
   status,
   theme,
   onToggleTheme,
+  onRefreshStatus,
   onUnlocked,
 }: {
   status: VaultStatusResponse;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  onRefreshStatus: () => Promise<VaultStatusResponse | null>;
   onUnlocked: (params: {
     payload: VaultPayload;
     session: DerivedSessionKey;
@@ -68,6 +71,17 @@ export function LockScreen({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const strength = evaluatePasswordStrength(password);
+
+  // Keep form mode strictly aligned with server vault status (e.g. after delete/lock/other tab)
+  useEffect(() => {
+    setMode(status.initialized ? 'unlock' : 'setup');
+    setPassword('');
+    setConfirmPassword('');
+    setHint('');
+    setShowHint(false);
+    setShowPassword(false);
+    setError('');
+  }, [status.initialized, status.salt]);
 
   const triggerShake = () => {
     setShake(true);
@@ -102,6 +116,10 @@ export function LockScreen({
         lastUnlockedAt: res.lastUnlockedAt,
       });
     } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        await onRefreshStatus();
+        setMode('setup');
+      }
       setError(err instanceof Error ? err.message : 'Unable to unlock vault.');
       triggerShake();
     } finally {
@@ -159,6 +177,10 @@ export function LockScreen({
         lastUnlockedAt: res.lastUnlockedAt,
       });
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await onRefreshStatus();
+        setMode('unlock');
+      }
       setError(err instanceof Error ? err.message : 'Unable to create vault.');
       triggerShake();
     } finally {
@@ -215,6 +237,10 @@ export function LockScreen({
         lastUnlockedAt: res.lastUnlockedAt,
       });
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await onRefreshStatus();
+        setMode('unlock');
+      }
       setError(err instanceof Error ? err.message : 'Could not restore backup.');
       triggerShake();
     } finally {

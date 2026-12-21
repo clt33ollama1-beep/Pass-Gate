@@ -119,43 +119,51 @@ export default function App() {
   );
 
   // Load initial SQLite vault status from server
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (): Promise<VaultStatusResponse | null> => {
     try {
       setBootError('');
       const s = await fetchVaultStatus();
       setStatus(s);
+      return s;
     } catch (err) {
       setBootError(
         err instanceof Error
           ? err.message
           : 'Unable to reach Keystone SQLite server.'
       );
+      return null;
     }
   }, []);
 
   useEffect(() => {
-    refreshStatus();
+    void refreshStatus();
   }, [refreshStatus]);
 
   const handleLock = useCallback(
     async (reason?: string) => {
-      setSession((prev) => {
-        clearSessionKey(prev);
-        return null;
-      });
-      setPayload(null);
-      setSelectedItemId(null);
-      setEditorState({ open: false });
-      setSettingsOpen(false);
-      setSearchQuery('');
-      lastCopiedRef.current = null;
-      if (clipboardTimerRef.current) {
-        window.clearTimeout(clipboardTimerRef.current);
-        clipboardTimerRef.current = null;
+      try {
+        await lockServerVault();
+      } finally {
+        const fresh = await refreshStatus();
+        setSession((prev) => {
+          clearSessionKey(prev);
+          return null;
+        });
+        setPayload(null);
+        setHint(fresh?.hint);
+        setSelectedVaultId('all');
+        setNavView({ type: 'all' });
+        setSelectedItemId(null);
+        setEditorState({ open: false });
+        setSettingsOpen(false);
+        setSearchQuery('');
+        lastCopiedRef.current = null;
+        if (clipboardTimerRef.current) {
+          window.clearTimeout(clipboardTimerRef.current);
+          clipboardTimerRef.current = null;
+        }
+        if (reason) showToast(reason);
       }
-      await lockServerVault();
-      await refreshStatus();
-      if (reason) showToast(reason);
     },
     [refreshStatus, showToast]
   );
@@ -420,12 +428,27 @@ export default function App() {
 
   // Locked or first-run setup
   if (!session || !payload) {
+    const lockKey = status!.initialized ? `unlock-${status!.salt || 'init'}` : 'setup';
     return (
       <LockScreen
+        key={lockKey}
         status={status!}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onUnlocked={({ payload: unlockedPayload, session: nextSession, revision: rev, hint: h }) => {
+        onRefreshStatus={refreshStatus}
+        onUnlocked={({ payload: unlockedPayload, session: nextSession, revision: rev, hint: h, updatedAt, lastUnlockedAt }) => {
+          setStatus((prev) => ({
+            initialized: true,
+            storage: 'sqlite',
+            kdf: 'PBKDF2-SHA256',
+            iterations: nextSession.iterations,
+            salt: nextSession.salt,
+            revision: rev,
+            hint: h,
+            updatedAt,
+            lastUnlockedAt,
+            createdAt: prev?.createdAt || updatedAt,
+          }));
           setPayload({
             ...unlockedPayload,
             settings: { ...DEFAULT_SETTINGS, ...unlockedPayload.settings },
@@ -433,6 +456,9 @@ export default function App() {
           setSession(nextSession);
           setRevision(rev);
           setHint(h);
+          setSelectedVaultId('all');
+          setNavView({ type: 'all' });
+          setSearchQuery('');
           const firstActive = unlockedPayload.items.find((i) => !i.trashed && !i.archived);
           setSelectedItemId(firstActive?.id || null);
         }}
@@ -784,9 +810,24 @@ export default function App() {
         }}
         onVaultDeleted={async () => {
           setSettingsOpen(false);
-          setSession(null);
+          setStatus({ initialized: false, storage: 'sqlite' });
+          setSession((prev) => {
+            clearSessionKey(prev);
+            return null;
+          });
           setPayload(null);
+          setRevision(1);
+          setHint(undefined);
+          setSelectedVaultId('all');
+          setNavView({ type: 'all' });
           setSelectedItemId(null);
+          setEditorState({ open: false });
+          setSearchQuery('');
+          lastCopiedRef.current = null;
+          if (clipboardTimerRef.current) {
+            window.clearTimeout(clipboardTimerRef.current);
+            clipboardTimerRef.current = null;
+          }
           await refreshStatus();
           showToast('Vault deleted from SQLite.');
         }}
